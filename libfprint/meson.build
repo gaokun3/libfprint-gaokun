@@ -143,6 +143,8 @@ driver_sources = {
         [ 'drivers/virtual-device.c' ],
     'virtual_device_storage' :
         [ 'drivers/virtual-device-storage.c' ],
+    'gaokun3_fpcmd' :
+        [ 'drivers/gaokun3_fpcmd/gaokun3_fpcmd.c', 'drivers/gaokun3_fpcmd/gaokun3-matcher.c' ],
     'synaptics' :
         [ 'drivers/synaptics/synaptics.c', 'drivers/synaptics/bmkt_message.c' ],
     'goodixmoc' :

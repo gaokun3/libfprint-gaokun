@@ -133,8 +133,11 @@ gx_gpio_reset (void)
   struct gpio_v2_line_request req;
   struct gpio_v2_line_values values;
   int chip, fd;
+  const gchar *chip_path = g_getenv ("FP_GAOKUN3_GPIOCHIP");
 
-  chip = open ("/dev/gpiochip4", O_RDONLY | O_CLOEXEC);
+  if (!chip_path || !*chip_path)
+    chip_path = "/dev/gpiochip4";
+  chip = open (chip_path, O_RDONLY | O_CLOEXEC);
   if (chip < 0)
     return -1;
   memset (&info, 0, sizeof (info));
@@ -821,6 +824,7 @@ dev_open (FpDevice *dev)
   const gchar *env = fpi_device_get_virtual_env (dev);
   const gchar *path = (env && *env) ? env : GX_DEFAULT_DEVICE;
   g_autoptr(GError) error = NULL;
+  __u32 sensor = GAOKUN3_FPCMD_SENSOR_GOODIX;
 
   self->fd = open (path, O_RDWR | O_CLOEXEC);
   if (self->fd < 0)
@@ -832,13 +836,21 @@ dev_open (FpDevice *dev)
       return;
     }
 
+  /* The multi-sensor kernel defaults to FocalTech. This driver is Goodix-only.
+   * Older Goodix-only kernels lack SET_SENSOR and may return ENOTTY. */
+  if (ioctl (self->fd, GAOKUN3_FPCMD_IOC_SET_SENSOR, &sensor) < 0 &&
+      errno != ENOTTY)
+    {
+      error = fpi_device_error_new_msg (FP_DEVICE_ERROR_PROTO,
+                                        "SET_SENSOR: %s", strerror (errno));
+      goto fail;
+    }
+
   if (ioctl (self->fd, GAOKUN3_FPCMD_IOC_LOAD) < 0)
     {
-      fpi_device_open_complete (dev,
-                                fpi_device_error_new_msg (FP_DEVICE_ERROR_PROTO,
-                                                          "LOAD: %s",
-                                                          strerror (errno)));
-      return;
+      error = fpi_device_error_new_msg (FP_DEVICE_ERROR_PROTO,
+                                        "LOAD: %s", strerror (errno));
+      goto fail;
     }
 
   self->gpio_fd = gx_gpio_reset ();
@@ -847,25 +859,33 @@ dev_open (FpDevice *dev)
 
   if (ioctl (self->fd, GAOKUN3_FPCMD_IOC_INIT) < 0)
     {
-      fpi_device_open_complete (dev,
-                                fpi_device_error_new_msg (FP_DEVICE_ERROR_PROTO,
-                                                          "INIT: %s",
-                                                          strerror (errno)));
-      return;
+      error = fpi_device_error_new_msg (FP_DEVICE_ERROR_PROTO,
+                                        "INIT: %s", strerror (errno));
+      goto fail;
     }
   if (ioctl (self->fd, GAOKUN3_FPCMD_IOC_PROBE) < 0)
     {
-      fpi_device_open_complete (dev,
-                                fpi_device_error_new_msg (FP_DEVICE_ERROR_PROTO,
-                                                          "PROBE: %s",
-                                                          strerror (errno)));
-      return;
+      error = fpi_device_error_new_msg (FP_DEVICE_ERROR_PROTO,
+                                        "PROBE: %s", strerror (errno));
+      goto fail;
     }
 
   /* Best effort baseline; a finger may be on the sensor already. */
   gx_refresh_base (self);
   if (!self->base_ok)
     g_debug ("no clean baseline at open; will refresh later");
+  fpi_device_open_complete (dev, NULL);
+  return;
+
+fail:
+  /* Release the single-owner transport on every failed open, before releasing
+   * the GPIO reset line, so a subsequent attempt can acquire the device. */
+  ioctl (self->fd, GAOKUN3_FPCMD_IOC_UNLOAD);
+  close (self->fd);
+  self->fd = -1;
+  gx_gpio_release (self->gpio_fd);
+  self->gpio_fd = -1;
+  self->base_ok = FALSE;
   fpi_device_open_complete (dev, g_steal_pointer (&error));
 }
 

@@ -1,12 +1,7 @@
 /* SPDX-License-Identifier: LGPL-2.1-or-later
  *
- * libfprint driver for the Goodix GDIX5125 fingerprint sensor in the
- * Huawei Gaokun3, driven through /dev/gaokun3_fpcmd (QSEECom TA transport).
- *
- * The sensor itself only delivers a 36 x 160 strip of 12-bit samples.  The
- * driver therefore owns the whole policy: GPIO reset, no-finger baseline,
- * multi-frame capture, the Android HAL's decodeGoodix() mapping, and matching
- * with the portable gaokun3-matcher (same code as the vendor HAL).
+ * Huawei Gaokun3 Goodix GDIX5125 and FocalTech FTE7001 driver.
+ * Both use the QSEECom transport and the portable gaokun3 matcher.
  */
 
 #define FP_COMPONENT "gaokun3_fpcmd"
@@ -23,6 +18,7 @@
 
 #include "gaokun3_fpcmd.h"
 #include "gaokun3-matcher.h"
+#include "focaltech.h"
 
 #define GX_WIDTH GAOKUN3_FPCMD_GOODIX_WIDTH
 #define GX_HEIGHT GAOKUN3_FPCMD_GOODIX_HEIGHT
@@ -60,6 +56,10 @@ struct _FpDeviceGaokun3Fpcmd
 
   int fd;
   int gpio_fd;
+  gboolean focaltech;
+  gboolean bore_abi;
+  gboolean needs_rearm;
+  guint retries;
   uint16_t *base;
   gboolean base_ok;
 
@@ -124,15 +124,11 @@ gx_finger_status (FpDeviceGaokun3Fpcmd *self)
   return status;
 }
 
-/* Android HAL pulses TLMM GPIO185 (gpiochip4, f100000.pinctrl line 185)
- * after LOAD and before INIT: high 10 ms, low, then hold low all session. */
 static int
-gx_gpio_reset (void)
+open_tlmm (void)
 {
   struct gpiochip_info info;
-  struct gpio_v2_line_request req;
-  struct gpio_v2_line_values values;
-  int chip, fd;
+  int chip;
   const gchar *chip_path = g_getenv ("FP_GAOKUN3_GPIOCHIP");
 
   if (!chip_path || !*chip_path)
@@ -148,6 +144,55 @@ gx_gpio_reset (void)
       errno = ENODEV;
       return -1;
     }
+
+  return chip;
+}
+
+/* ACPI SPBA _HID samples TLMM 61/62 as 0/1 for FTE7001, 1/0 for GDIX5125.
+ * Request both straps together without changing their bias or direction. */
+static gboolean
+detect_sensor (FpDeviceGaokun3Fpcmd *self)
+{
+  struct gpio_v2_line_request req = {
+    .offsets = { 61, 62 },
+    .num_lines = 2,
+    .consumer = "fprintd-gaokun3",
+  };
+  struct gpio_v2_line_values values = { .mask = 3 };
+  int chip = open_tlmm ();
+  int ret;
+
+  if (chip < 0)
+    return FALSE;
+  ret = ioctl (chip, GPIO_V2_GET_LINE_IOCTL, &req);
+  close (chip);
+  if (ret < 0)
+    return FALSE;
+  ret = ioctl (req.fd, GPIO_V2_LINE_GET_VALUES_IOCTL, &values);
+  close (req.fd);
+  if (ret < 0)
+    return FALSE;
+  if (values.bits != 1 && values.bits != 2)
+    {
+      errno = ENODEV;
+      return FALSE;
+    }
+  self->focaltech = values.bits == 2;
+  return TRUE;
+}
+
+/* Android HAL pulses TLMM GPIO185 (gpiochip4, f100000.pinctrl line 185)
+ * after LOAD and before INIT: high 10 ms, low, then hold low all session. */
+static int
+gx_gpio_reset (void)
+{
+  struct gpio_v2_line_request req;
+  struct gpio_v2_line_values values;
+  int chip = open_tlmm ();
+  int fd;
+
+  if (chip < 0)
+    return -1;
 
   memset (&req, 0, sizeof (req));
   req.offsets[0] = 185;
@@ -319,17 +364,20 @@ gx_print_append_frame (FpPrint *print, const Gaokun3Frame *frame)
   g_variant_builder_add_value (&builder,
                                g_variant_new_fixed_array (G_VARIANT_TYPE_BYTE,
                                                           frame->pixels,
-                                                          GX_PIXELS, 1));
+                                                          frame->width * frame->height, 1));
   g_object_set (print, "fpi-data", g_variant_builder_end (&builder), NULL);
   return TRUE;
 }
 
 /* Decode all stored frames into feature sets. */
 static guint
-gx_print_load_templates (FpPrint *print, Gaokun3FeatureSet **out)
+gx_print_load_templates (FpPrint *print, gboolean focaltech, Gaokun3FeatureSet **out)
 {
   g_autoptr(GVariant) frames = gx_print_get_frames (print);
-  guint n = frames ? g_variant_n_children (frames) : 0;
+  guint width = focaltech ? FT_WIDTH : GX_WIDTH;
+  guint height = focaltech ? FT_HEIGHT : GX_HEIGHT;
+  guint n = frames && g_variant_is_of_type (frames, G_VARIANT_TYPE ("aay")) ?
+            g_variant_n_children (frames) : 0;
   Gaokun3FeatureSet *sets = g_new0 (Gaokun3FeatureSet, MAX (n, 1));
   guint used = 0;
 
@@ -339,14 +387,14 @@ gx_print_load_templates (FpPrint *print, Gaokun3FeatureSet **out)
       gsize len = 0;
       const guint8 *data = g_variant_get_fixed_array (child, &len, 1);
 
-      if (len == GX_PIXELS)
+      if (len == width * height)
         {
           Gaokun3Frame frame = {
-            .width = GX_WIDTH,
-            .height = GX_HEIGHT,
+            .width = width,
+            .height = height,
           };
 
-          memcpy (frame.pixels, data, GX_PIXELS);
+          memcpy (frame.pixels, data, len);
           sets[used] = gaokun3_feature_extract (&frame);
           if (sets[used].n_feats > 0)
             used++;
@@ -506,11 +554,11 @@ gx_verify_finish (FpDeviceGaokun3Fpcmd *self, FpiMatchResult result,
   self->tick_pending = FALSE;
   self->phase = GX_IDLE;
   gx_report_absent (dev);
-  if (error)
+  if (error && error->domain != FP_DEVICE_RETRY)
     fpi_device_verify_complete (dev, error);
   else
     {
-      fpi_device_verify_report (dev, result, NULL, NULL);
+      fpi_device_verify_report (dev, result, NULL, error);
       fpi_device_verify_complete (dev, NULL);
     }
   for (guint i = 0; i < self->n_templates; i++)
@@ -520,14 +568,10 @@ gx_verify_finish (FpDeviceGaokun3Fpcmd *self, FpiMatchResult result,
 }
 
 static gboolean
-gx_verify_scan_frame (FpDeviceGaokun3Fpcmd *self, Gaokun3Frame *frame)
+match_frame (FpDeviceGaokun3Fpcmd *self, const Gaokun3Frame *frame)
 {
   Gaokun3FeatureSet probe;
   float score = 0.0f;
-
-  if (!gx_capture_raw (self, self->raw) ||
-      !gx_decode (self->raw, self->base, frame))
-    return FALSE;
 
   probe = gaokun3_feature_extract (frame);
   if (probe.n_feats == 0)
@@ -546,6 +590,110 @@ gx_verify_scan_frame (FpDeviceGaokun3Fpcmd *self, Gaokun3Frame *frame)
   if (score > self->best_score)
     self->best_score = score;
   return TRUE;
+}
+
+/* FTE7001 status means an image is ready, not that the finger is still
+ * down. Consume it once, then rearm after a debounce interval. */
+static void
+ft_tick (FpDeviceGaokun3Fpcmd *self)
+{
+  FpDevice *dev = FP_DEVICE (self);
+  gboolean enroll = self->phase == GX_ENROLL_WAIT;
+  Gaokun3Frame frame = { 0 };
+  const char *operation;
+  GError *error;
+  int status;
+
+  if (self->needs_rearm)
+    {
+      operation = self->bore_abi ? "WAKE" : "INIT";
+      if (ioctl (self->fd, self->bore_abi ? GAOKUN3_FPCMD_IOC_WAKE :
+                 GAOKUN3_FPCMD_IOC_INIT) < 0)
+        goto retry;
+      self->needs_rearm = FALSE;
+      self->retries = 0;
+      gx_report_waiting (dev);
+    }
+
+  operation = "GET_FINGER_STATUS";
+  status = gx_finger_status (self);
+  if (status < 0)
+    goto retry;
+  self->retries = 0;
+  if (!status)
+    {
+      if (!enroll && g_get_monotonic_time () >= self->deadline)
+        {
+          gx_verify_finish (self, FPI_MATCH_FAIL, NULL);
+          return;
+        }
+      gx_schedule (self, 30);
+      return;
+    }
+
+  gx_report_present (dev);
+  self->needs_rearm = TRUE;
+  if (!ft_capture (self->fd, self->bore_abi, &frame))
+    {
+      operation = "CAPTURE";
+      if (errno != ENODATA)
+        goto fail;
+      goto poor_quality;
+    }
+
+  if (!enroll)
+    {
+      if (!match_frame (self, &frame))
+        goto poor_quality;
+      gx_verify_finish (self, self->best_score >= GX_MATCH_SCORE ?
+                        FPI_MATCH_SUCCESS : FPI_MATCH_FAIL, NULL);
+      return;
+    }
+
+  Gaokun3FeatureSet features = gaokun3_feature_extract (&frame);
+  gboolean usable = features.n_feats > 0;
+
+  gaokun3_feature_set_free (&features);
+  if (!usable)
+    goto poor_quality;
+
+  gx_print_append_frame (self->print, &frame);
+  gx_report_absent (dev);
+  self->stage++;
+  fpi_device_enroll_progress (dev, self->stage, NULL, NULL);
+  if (self->stage == FT_ENROLL_STAGES)
+    gx_enroll_finish (self, NULL);
+  else
+    gx_schedule (self, 350);
+  return;
+
+poor_quality:
+  error = fpi_device_retry_new (FP_DEVICE_RETRY_GENERAL);
+  if (enroll)
+    {
+      gx_report_absent (dev);
+      fpi_device_enroll_progress (dev, self->stage, NULL, error);
+      gx_schedule (self, 350);
+    }
+  else
+    gx_verify_finish (self, FPI_MATCH_ERROR, error);
+  return;
+
+retry:
+  /* Older firmware can return a malformed status during rearm. Keep
+   * cancellation responsive and never replay a CAPTURE. */
+  if ((errno == EPROTO || errno == EBADMSG) && ++self->retries < 5)
+    {
+      gx_schedule (self, 40);
+      return;
+    }
+fail:
+  error = fpi_device_error_new_msg (FP_DEVICE_ERROR_PROTO, "%s: %s",
+                                    operation, strerror (errno));
+  if (enroll)
+    gx_enroll_finish (self, error);
+  else
+    gx_verify_finish (self, FPI_MATCH_ERROR, error);
 }
 
 static void
@@ -568,6 +716,12 @@ gx_tick (FpDeviceGaokun3Fpcmd *self)
         gx_enroll_finish (self, error);
       else
         gx_verify_finish (self, FPI_MATCH_ERROR, error);
+      return;
+    }
+
+  if (self->focaltech)
+    {
+      ft_tick (self);
       return;
     }
 
@@ -784,7 +938,9 @@ gx_tick (FpDeviceGaokun3Fpcmd *self)
       {
         Gaokun3Frame frame;
 
-        gx_verify_scan_frame (self, &frame);
+        if (gx_capture_raw (self, self->raw) &&
+            gx_decode (self->raw, self->base, &frame))
+          match_frame (self, &frame);
         if (self->best_score >= GX_MATCH_SCORE)
           {
             gx_verify_finish (self, FPI_MATCH_SUCCESS, NULL);
@@ -813,8 +969,25 @@ gx_tick (FpDeviceGaokun3Fpcmd *self)
 static void
 dev_probe (FpDevice *dev)
 {
-  fpi_device_probe_complete (dev, "gaokun3_fpcmd", "Goodix GDIX5125 (Gaokun3)",
-                             NULL);
+  FpDeviceGaokun3Fpcmd *self = FPI_DEVICE_GAOKUN3_FPCMD (dev);
+
+  if (!detect_sensor (self))
+    {
+      fpi_device_probe_complete (dev, NULL, NULL,
+                                 fpi_device_error_new_msg (FP_DEVICE_ERROR_GENERAL,
+                                                           "TLMM GPIO61/62: %s",
+                                                           strerror (errno)));
+      return;
+    }
+  if (self->focaltech)
+    {
+      fpi_device_set_nr_enroll_stages (dev, FT_ENROLL_STAGES);
+      fpi_device_probe_complete (dev, "gaokun3_fte7001",
+                                 "FocalTech FTE7001 (Gaokun3)", NULL);
+    }
+  else
+    fpi_device_probe_complete (dev, "gaokun3_fpcmd",
+                               "Goodix GDIX5125 (Gaokun3)", NULL);
 }
 
 static void
@@ -824,7 +997,7 @@ dev_open (FpDevice *dev)
   const gchar *env = fpi_device_get_virtual_env (dev);
   const gchar *path = (env && *env) ? env : GX_DEFAULT_DEVICE;
   g_autoptr(GError) error = NULL;
-  __u32 sensor = GAOKUN3_FPCMD_SENSOR_GOODIX;
+  __u32 sensor;
 
   self->fd = open (path, O_RDWR | O_CLOEXEC);
   if (self->fd < 0)
@@ -836,10 +1009,23 @@ dev_open (FpDevice *dev)
       return;
     }
 
-  /* The multi-sensor kernel defaults to FocalTech. This driver is Goodix-only.
-   * Older Goodix-only kernels lack SET_SENSOR and may return ENOTTY. */
+  /* Only the bore ABI implements the read-direction GET_SENSOR ioctl.
+   * It reverses the sensor IDs and returns plaintext FocalTech frames. */
+  self->bore_abi = ioctl (self->fd, GAOKUN3_FPCMD_IOC_GET_SENSOR, &sensor) == 0;
+  if (!self->bore_abi && errno != ENOTTY)
+    {
+      error = fpi_device_error_new_msg (FP_DEVICE_ERROR_PROTO,
+                                        "GET_SENSOR: %s", strerror (errno));
+      goto fail;
+    }
+  sensor = self->focaltech ? GAOKUN3_FPCMD_SENSOR_FOCALTECH :
+                            GAOKUN3_FPCMD_SENSOR_GOODIX;
+  if (self->bore_abi)
+    sensor ^= 1;
+
+  /* Legacy Goodix-only kernels have no SET_SENSOR. */
   if (ioctl (self->fd, GAOKUN3_FPCMD_IOC_SET_SENSOR, &sensor) < 0 &&
-      errno != ENOTTY)
+      (errno != ENOTTY || self->focaltech || self->bore_abi))
     {
       error = fpi_device_error_new_msg (FP_DEVICE_ERROR_PROTO,
                                         "SET_SENSOR: %s", strerror (errno));
@@ -851,6 +1037,25 @@ dev_open (FpDevice *dev)
       error = fpi_device_error_new_msg (FP_DEVICE_ERROR_PROTO,
                                         "LOAD: %s", strerror (errno));
       goto fail;
+    }
+
+  if (self->focaltech)
+    {
+      for (int attempt = 0; ; attempt++)
+        {
+          if (ioctl (self->fd, GAOKUN3_FPCMD_IOC_INIT) == 0)
+            break;
+          if (attempt == 4 || (errno != EPROTO && errno != EBADMSG))
+            {
+              error = fpi_device_error_new_msg (FP_DEVICE_ERROR_PROTO,
+                                                "INIT: %s", strerror (errno));
+              goto fail;
+            }
+          g_usleep (40000);
+        }
+      self->needs_rearm = FALSE;
+      fpi_device_open_complete (dev, NULL);
+      return;
     }
 
   self->gpio_fd = gx_gpio_reset ();
@@ -923,7 +1128,8 @@ dev_enroll (FpDevice *dev)
   self->deadline = g_get_monotonic_time () +
                    (gint64) GX_FINGER_TIMEOUT_MS * 1000;
 
-  if (!self->base_ok)
+  self->retries = 0;
+  if (!self->focaltech && !self->base_ok)
     gx_refresh_base (self);
   gx_report_waiting (dev);
   gx_schedule (self, 50);
@@ -937,7 +1143,7 @@ dev_verify (FpDevice *dev)
 
   fpi_device_get_verify_data (dev, &print);
   self->templates = NULL;
-  self->n_templates = gx_print_load_templates (print, &self->templates);
+  self->n_templates = gx_print_load_templates (print, self->focaltech, &self->templates);
   self->best_score = 0.0f;
   self->phase = GX_VERIFY_WAIT;
   self->deadline = g_get_monotonic_time () +
@@ -950,7 +1156,8 @@ dev_verify (FpDevice *dev)
                                                   "print has no usable frames"));
       return;
     }
-  if (!self->base_ok)
+  self->retries = 0;
+  if (!self->focaltech && !self->base_ok)
     gx_refresh_base (self);
   gx_report_waiting (dev);
   gx_schedule (self, 50);

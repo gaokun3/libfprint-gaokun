@@ -8,4 +8,4 @@
 #define FT_HEIGHT 196
 #define FT_ENROLL_STAGES 10
 
-gboolean ft_capture (int fd, gboolean plaintext, Gaokun3Frame *frame);
+gboolean ft_capture (int fd, Gaokun3Frame *frame);

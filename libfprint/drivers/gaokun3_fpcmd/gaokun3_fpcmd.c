@@ -57,7 +57,6 @@ struct _FpDeviceGaokun3Fpcmd
   int fd;
   int gpio_fd;
   gboolean focaltech;
-  gboolean bore_abi;
   gboolean needs_rearm;
   guint retries;
   uint16_t *base;
@@ -606,9 +605,8 @@ ft_tick (FpDeviceGaokun3Fpcmd *self)
 
   if (self->needs_rearm)
     {
-      operation = self->bore_abi ? "WAKE" : "INIT";
-      if (ioctl (self->fd, self->bore_abi ? GAOKUN3_FPCMD_IOC_WAKE :
-                 GAOKUN3_FPCMD_IOC_INIT) < 0)
+      operation = "INIT";
+      if (ioctl (self->fd, GAOKUN3_FPCMD_IOC_INIT) < 0)
         goto retry;
       self->needs_rearm = FALSE;
       self->retries = 0;
@@ -633,7 +631,7 @@ ft_tick (FpDeviceGaokun3Fpcmd *self)
 
   gx_report_present (dev);
   self->needs_rearm = TRUE;
-  if (!ft_capture (self->fd, self->bore_abi, &frame))
+  if (!ft_capture (self->fd, &frame))
     {
       operation = "CAPTURE";
       if (errno != ENODATA)
@@ -1009,23 +1007,9 @@ dev_open (FpDevice *dev)
       return;
     }
 
-  /* Only the bore ABI implements the read-direction GET_SENSOR ioctl.
-   * It reverses the sensor IDs and returns plaintext FocalTech frames. */
-  self->bore_abi = ioctl (self->fd, GAOKUN3_FPCMD_IOC_GET_SENSOR, &sensor) == 0;
-  if (!self->bore_abi && errno != ENOTTY)
-    {
-      error = fpi_device_error_new_msg (FP_DEVICE_ERROR_PROTO,
-                                        "GET_SENSOR: %s", strerror (errno));
-      goto fail;
-    }
   sensor = self->focaltech ? GAOKUN3_FPCMD_SENSOR_FOCALTECH :
                             GAOKUN3_FPCMD_SENSOR_GOODIX;
-  if (self->bore_abi)
-    sensor ^= 1;
-
-  /* Legacy Goodix-only kernels have no SET_SENSOR. */
-  if (ioctl (self->fd, GAOKUN3_FPCMD_IOC_SET_SENSOR, &sensor) < 0 &&
-      (errno != ENOTTY || self->focaltech || self->bore_abi))
+  if (ioctl (self->fd, GAOKUN3_FPCMD_IOC_SET_SENSOR, &sensor) < 0)
     {
       error = fpi_device_error_new_msg (FP_DEVICE_ERROR_PROTO,
                                         "SET_SENSOR: %s", strerror (errno));

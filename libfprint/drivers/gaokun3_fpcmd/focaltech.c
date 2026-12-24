@@ -86,7 +86,7 @@ decode_frame (const uint16_t *raw, Gaokun3Frame *frame)
 }
 
 gboolean
-ft_capture (int fd, gboolean plaintext, Gaokun3Frame *frame)
+ft_capture (int fd, Gaokun3Frame *frame)
 {
   g_autofree uint16_t *raw = g_malloc0 (FT_BYTES + EVP_MAX_BLOCK_LENGTH);
   struct gaokun3_fpcmd_capture cap = {
@@ -97,8 +97,7 @@ ft_capture (int fd, gboolean plaintext, Gaokun3Frame *frame)
 
   if (ioctl (fd, GAOKUN3_FPCMD_IOC_CAPTURE, &cap) == 0)
     {
-      if (cap.image_bytes != FT_BYTES ||
-          (!plaintext && !decrypt_frame ((guint8 *) raw)))
+      if (cap.image_bytes != FT_BYTES || !decrypt_frame ((guint8 *) raw))
         errno = EPROTO;
       else if (!(ok = decode_frame (raw, frame)))
         errno = ENODATA;
